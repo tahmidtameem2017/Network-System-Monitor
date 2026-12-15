@@ -3,8 +3,13 @@
 
 #include <stddef.h>
 
-#define MAX_FRAME 65536
-#define MAX_PAYLOAD 65532
+/* Normal messages (PROBE, ECHO request) fit here. */
+#define SMALL_FRAME     65536
+#define SMALL_PAYLOAD   (SMALL_FRAME - 4)
+
+/* Bulk replies (1 MB sealed + 48 B overhead) need bigger frames. */
+#define MAX_FRAME       (2 * 1024 * 1024)
+#define MAX_PAYLOAD     (MAX_FRAME - 4)
 
 int read_health_file(const char *path, char *buffer, size_t size, size_t *bytes_read);
 
