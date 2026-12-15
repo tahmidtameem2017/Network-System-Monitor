@@ -1,3 +1,7 @@
+#include "protocol.h"
+#include "crypto.h"
+#include "keys.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,23 +10,15 @@
 #include <errno.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <sys/select.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 
-#include "protocol.h"
+static volatile sig_atomic_t stop = 0;
+static void on_sig(int s) { (void)s; stop = 1; }
 
-volatile sig_atomic_t stop_requested = 0;
-
-
-// Handle termination signals
-void handle_signal(int sig)
-{
-    (void)sig;
-    stop_requested = 1;
-}
-
-
-// Validate and convert the port number
+/* Validate and convert the port number. */
 static int parse_port(const char *text, int *port)
 {
     char *end;
@@ -30,227 +26,242 @@ static int parse_port(const char *text, int *port)
 
     errno = 0;
     value = strtol(text, &end, 10);
-
     if (errno != 0 || *text == '\0' || *end != '\0' ||
         value < 1 || value > 65535) {
         return -1;
     }
-
     *port = (int)value;
     return 0;
 }
 
-
-// Check that the request is PROBE followed by a sequence number
-static int valid_probe(const char *buffer, size_t length)
+/* Seal `plaintext` with the center's public key and send as one frame. */
+static int send_sealed(int fd, const void *plaintext, size_t plaintext_len,
+                       unsigned char *seal_buf, size_t seal_cap)
 {
-    const char prefix[] = "PROBE ";
-    size_t prefix_length = sizeof(prefix) - 1;
+    if (plaintext_len + SEAL_OVERHEAD > seal_cap) return -1;
 
-    if (length <= prefix_length + 1 ||
-        memcmp(buffer, prefix, prefix_length) != 0 ||
-        buffer[length - 1] != '\n') {
-        return 0;
+    int rc = crypto_seal(plaintext, plaintext_len, seal_buf, seal_cap,
+                         CENTER_PUBLIC_KEY);
+    if (rc != 0) return -1;
+
+    size_t sealed_len = plaintext_len + crypto_box_SEALBYTES;
+    return send_frame(fd, (const char *)seal_buf, sealed_len);
+}
+
+/* Strictly parse "PROBE <seq>\n". */
+static int parse_probe(const char *req, size_t len, unsigned long *seq)
+{
+    int consumed = 0;
+    if (sscanf(req, "PROBE %lu%n", seq, &consumed) != 1) return 0;
+    return consumed > 0 && (size_t)consumed + 1 == len &&
+           req[consumed] == '\n';
+}
+
+/* Strictly parse "ECHO <seq> <n>\n" and check the payload length. */
+static int parse_echo(const char *req, size_t len, unsigned long *seq,
+                      size_t *nbytes)
+{
+    int consumed = 0;
+    if (sscanf(req, "ECHO %lu %zu%n", seq, nbytes, &consumed) != 2) return 0;
+    if (consumed <= 0 || (size_t)consumed + 1 > len) return 0;
+    if (req[consumed] != '\n') return 0;
+    return len - (size_t)consumed - 1 == *nbytes;
+}
+
+/* Strictly parse "BULK <seq> <n>\n". */
+static int parse_bulk(const char *req, size_t len, unsigned long *seq,
+                      size_t *nbytes)
+{
+    int consumed = 0;
+    if (sscanf(req, "BULK %lu %zu%n", seq, nbytes, &consumed) != 2) return 0;
+    return consumed > 0 && (size_t)consumed + 1 == len &&
+           req[consumed] == '\n';
+}
+
+static int handle_probe(int fd, const char *health_path, unsigned long seq,
+                        unsigned char *seal_buf, size_t seal_cap)
+{
+    char plain[SMALL_PAYLOAD];
+    int hdr = snprintf(plain, sizeof plain, "REPLY %lu\n", seq);
+    if (hdr < 0) return -1;
+    size_t used = (size_t)hdr;
+
+    FILE *f = fopen(health_path, "r");
+    if (!f) {
+        const char *msg = "error=no_health_file\n";
+        size_t m = strlen(msg);
+        if (used + m > sizeof plain) m = sizeof plain - used;
+        memcpy(plain + used, msg, m);
+        used += m;
+        return send_sealed(fd, plain, used, seal_buf, seal_cap);
     }
 
-    for (size_t i = prefix_length; i < length - 1; i++) {
-        if (!isdigit((unsigned char)buffer[i])) {
+    char chunk[512];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        if (used + got > sizeof plain) break;   /* truncate */
+        memcpy(plain + used, chunk, got);
+        used += got;
+    }
+    fclose(f);
+    return send_sealed(fd, plain, used, seal_buf, seal_cap);
+}
+
+static int handle_echo(int fd, const char *payload, size_t payload_len,
+                       unsigned char *seal_buf, size_t seal_cap)
+{
+    /* Payload is already "ECHO <seq> <n>\n<n bytes>". Echo back verbatim. */
+    return send_sealed(fd, payload, payload_len, seal_buf, seal_cap);
+}
+
+static int handle_bulk(int fd, unsigned long seq, size_t nbytes,
+                       unsigned char *plain_bulk, size_t plain_cap,
+                       unsigned char *seal_buf, size_t seal_cap)
+{
+    if (nbytes > plain_cap) return -1;
+
+    int hdr = snprintf((char *)plain_bulk, 64, "BULK %lu %zu\n", seq, nbytes);
+    if (hdr < 0) return -1;
+
+    size_t total = (size_t)hdr + nbytes;
+    if (total > plain_cap) return -1;
+
+    /* Fill with zeros — encryption is the point, not the data. */
+    memset(plain_bulk + hdr, 0, nbytes);
+
+    return send_sealed(fd, plain_bulk, total, seal_buf, seal_cap);
+}
+
+static int serve_one(int cfd, const char *health_path, char *req,
+                     size_t req_cap, unsigned char *seal_buf, size_t seal_cap,
+                     unsigned char *plain_bulk, size_t plain_cap)
+{
+    for (;;) {
+        size_t req_len = 0;
+        if (recv_frame(cfd, req, req_cap, &req_len) != 0) return 0;
+
+        unsigned long seq = 0;
+        size_t nbytes = 0;
+
+        if (parse_probe(req, req_len, &seq)) {
+            if (handle_probe(cfd, health_path, seq, seal_buf, seal_cap) != 0)
+                return 0;
+        } else if (parse_echo(req, req_len, &seq, &nbytes)) {
+            if (handle_echo(cfd, req, req_len, seal_buf, seal_cap) != 0)
+                return 0;
+        } else if (parse_bulk(req, req_len, &seq, &nbytes)) {
+            if (handle_bulk(cfd, seq, nbytes, plain_bulk, plain_cap,
+                            seal_buf, seal_cap) != 0)
+                return 0;
+        } else {
+            const char *err = "ERROR bad_request\n";
+            unsigned char sbuf[128 + crypto_box_SEALBYTES];
+            if (crypto_seal((const unsigned char *)err, strlen(err), sbuf,
+                            sizeof sbuf, CENTER_PUBLIC_KEY) == 0) {
+                send_frame(cfd, (const char *)sbuf,
+                           strlen(err) + crypto_box_SEALBYTES);
+            }
             return 0;
         }
     }
-
-    return 1;
 }
 
-
-// Build the reply header and append health data
-static int build_reply(const char *probe, size_t probe_length,
-                       const char *health_data, size_t health_length,
-                       char *reply, size_t reply_size,
-                       size_t *reply_length)
+int main(int argc, char **argv)
 {
-    const char prefix[] = "PROBE ";
-    const char response_prefix[] = "REPLY ";
-    size_t sequence_length = probe_length - (sizeof(prefix) - 1) - 1;
-    size_t header_length = sizeof(response_prefix) - 1 +
-                           sequence_length + 1;
-
-    if (probe_length <= sizeof(prefix) ||
-        header_length + health_length > MAX_PAYLOAD ||
-        header_length + health_length > reply_size) {
-        errno = EMSGSIZE;
-        return -1;
-    }
-
-    memcpy(reply, response_prefix, sizeof(response_prefix) - 1);
-
-    memcpy(reply + sizeof(response_prefix) - 1,
-           probe + sizeof(prefix) - 1,
-           sequence_length);
-
-    reply[header_length - 1] = '\n';
-
-    memcpy(reply + header_length, health_data, health_length);
-
-    *reply_length = header_length + health_length;
-
-    return 0;
-}
-
-
-int main(int argc, char *argv[])
-{
-    int server_fd;
-    int client_fd;
-    int port;
-    int opt = 1;
-
-    struct sockaddr_in address;
-
-    char buffer[MAX_FRAME + 1];
-    char health_data[MAX_PAYLOAD + 1];
-    char reply[MAX_FRAME + 1];
-
-    size_t health_length;
-    size_t reply_length;
-    size_t received_length;
-
-    // Check command-line arguments
     if (argc != 3) {
-        fprintf(stderr, "Usage: %s <port> <health_file_path>\n",
-                argv[0]);
+        fprintf(stderr, "usage: %s <port> <health_path>\n", argv[0]);
         return 2;
     }
 
-    if (parse_port(argv[1], &port) == -1) {
+    int port;
+    if (parse_port(argv[1], &port) != 0) {
         fprintf(stderr, "Invalid port number\n");
         return 2;
     }
+    const char *health_path = argv[2];
 
-    // Register termination signals
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
+    if (crypto_setup() != 0) { fprintf(stderr, "crypto_setup failed\n"); return 1; }
 
-    if (sigaction(SIGINT, &sa, NULL) == -1 ||
-        sigaction(SIGTERM, &sa, NULL) == -1) {
-        perror("sigaction");
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT,  on_sig);
+    signal(SIGTERM, on_sig);
+
+    /* Bulk buffers live on the heap: 2 MB each is too much for the stack. */
+    unsigned char *seal_buf   = malloc(MAX_PAYLOAD);
+    unsigned char *plain_bulk = malloc(MAX_PAYLOAD);
+    char          *req        = malloc(MAX_PAYLOAD + 1);
+    if (!seal_buf || !plain_bulk || !req) {
+        fprintf(stderr, "malloc failed\n");
+        free(seal_buf);
+        free(plain_bulk);
+        free(req);
         return 1;
     }
 
-    // Create TCP socket
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) { perror("socket"); return 1; }
+    int one = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 
-    if (server_fd == -1) {
-        perror("socket");
-        return 1;
-    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons((unsigned short)port);
 
-    // Allow reuse of the address
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
-                   &opt, sizeof(opt)) == -1) {
-        perror("setsockopt");
-        close(server_fd);
-        return 1;
-    }
-
-    // Configure server address
-    memset(&address, 0, sizeof(address));
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons((uint16_t)port);
-
-    // Bind socket
-    if (bind(server_fd, (struct sockaddr *)&address,
-             sizeof(address)) == -1) {
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         perror("bind");
-        close(server_fd);
+        close(sfd);
         return 1;
     }
-
-    // Listen for connections
-    if (listen(server_fd, 5) == -1) {
+    if (listen(sfd, 16) != 0) {
         perror("listen");
-        close(server_fd);
+        close(sfd);
         return 1;
     }
 
-    // One startup line
-    printf("lw-client listening on port %d\n", port);
+    printf("lw-client listening on port %d, health=%s, crypto=sealed\n",
+           port, health_path);
     fflush(stdout);
 
-    // Main server loop
-    while (!stop_requested) {
+    while (!stop) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sfd, &rfds);
+        struct timeval tv = { 1, 0 };
+        int ready = select(sfd + 1, &rfds, NULL, NULL, &tv);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("select");
+            break;
+        }
+        if (ready == 0) continue;
 
-        client_fd = accept(server_fd, NULL, NULL);
-
-        if (client_fd == -1) {
-            if (errno == EINTR && stop_requested) {
-                break;
-            }
-
-            if (errno == EINTR) {
-                continue;
-            }
-
+        struct sockaddr_in ca;
+        socklen_t cl = sizeof ca;
+        int cfd = accept(sfd, (struct sockaddr *)&ca, &cl);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
             perror("accept");
-            continue;
+            break;
         }
 
-        // Receive frames from the center
-        while (!stop_requested) {
+        char ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &ca.sin_addr, ip, sizeof ip);
+        printf("lw-client: center %s:%d connected\n", ip, ntohs(ca.sin_port));
+        fflush(stdout);
 
-            if (recv_frame(client_fd, buffer, sizeof(buffer),
-                           &received_length) == -1) {
-                if (!stop_requested &&
-                    errno != ECONNRESET && errno != EINTR) {
-                    perror("recv_frame");
-                }
-                break;
-            }
-
-            // Validate PROBE message
-            if (!valid_probe(buffer, received_length)) {
-                fprintf(stderr, "Invalid PROBE message\n");
-                break;
-            }
-
-            // Read the health file
-            if (read_health_file(argv[2], health_data,
-                                 sizeof(health_data),
-                                 &health_length) == -1) {
-                break;
-            }
-
-            // Build REPLY message
-            if (build_reply(buffer, received_length,
-                            health_data, health_length,
-                            reply, sizeof(reply),
-                            &reply_length) == -1) {
-                perror("build_reply");
-                break;
-            }
-
-            // Send the reply frame
-            if (send_frame(client_fd, reply, reply_length) == -1) {
-                perror("send_frame");
-                break;
-            }
-        }
-
-        if (close(client_fd) == -1) {
-            perror("close client socket");
-        }
+        serve_one(cfd, health_path, req, MAX_PAYLOAD + 1,
+                  seal_buf, MAX_PAYLOAD, plain_bulk, MAX_PAYLOAD);
+        close(cfd);
+        printf("lw-client: center disconnected\n");
+        fflush(stdout);
     }
 
-    // Shutdown
-    if (close(server_fd) == -1) {
-        perror("close server socket");
-        return 1;
-    }
-
+    free(seal_buf);
+    free(plain_bulk);
+    free(req);
+    close(sfd);
     return 0;
 }
-
 
