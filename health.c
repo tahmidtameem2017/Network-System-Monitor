@@ -33,7 +33,7 @@ double health_cpu_pct(const cpu_times_t *prev, const cpu_times_t *cur){
 	return 100.0 *(dt-di)/dt;
 }
 
-int health_read_mem(double *total_kb, double *avail_kb){
+int health_read_mem(double *total_kb, double *avail_kb, double *free_kb){
 	FILE *f = fopen("/proc/meminfo", "r");
 	if(f == NULL) return -1;
 
@@ -41,18 +41,22 @@ int health_read_mem(double *total_kb, double *avail_kb){
 	int got = 0;
 	double val = 0.0;
 	while(fgets(line, (int)sizeof(line), f) != NULL){
-		if(sscanf(line, "MemTotal: %lf kb", &val) ==1){
+		if(sscanf(line, "MemTotal: %lf kb", &val) == 1){
 			*total_kb = val;
 			got |= 1;
 		}
-		else if(sscanf(line, "MemAvailable: %lf kb", &val)== 1){
-			*avail_kb =val;
+		else if(sscanf(line, "MemFree: %lf kb", &val) == 1){
+			*free_kb = val;
 			got |= 2;
 		}
-		if(got == 3) break;
+		else if(sscanf(line, "MemAvailable: %lf kb", &val) == 1){
+			*avail_kb = val;
+			got |= 4;
+		}
+		if(got == 7) break;
 	}
 	fclose(f);
-	return got == 3 ? 0 : -1;
+	return got == 7 ? 0 : -1;
 }
 
 int health_read_disk(const char *path, double *total_kb, double *free_kb){
@@ -100,11 +104,14 @@ static float used_pct(double total, double avail){
 int health_collect(health_t *h, cpu_times_t *prev, const char *disk_path){
 	memset(h, 0, sizeof(*h));
 	h->ts = (double)time(NULL);
+	struct timespec mono;
+	if(clock_gettime(CLOCK_MONOTONIC, &mono) != 0) return -1;
+	h->mono_s = (double)mono.tv_sec + (double)mono.tv_nsec / 1e9;
 	cpu_times_t cur;
 	if(health_read_cpu_times(&cur) != 0) return -1;
 	h->cpu_pct = health_cpu_pct(prev, &cur);
 	*prev = cur;
-	if(health_read_mem(&h->mem_total_kb, &h->mem_avail_kb) != 0) return -1;
+	if(health_read_mem(&h->mem_total_kb, &h->mem_avail_kb, &h->mem_free_kb) != 0) return -1;
 	h->mem_used_pct = used_pct(h->mem_total_kb, h->mem_avail_kb);
 	if(health_read_disk(disk_path, &h->disk_total_kb, &h->disk_free_kb) != 0) return -1;
 	h->disk_used_pct = used_pct(h->disk_total_kb, h->disk_free_kb);
@@ -114,7 +121,7 @@ int health_collect(health_t *h, cpu_times_t *prev, const char *disk_path){
 
 int health_format(const health_t *h, char *buf, int buflen){
 	if(buflen <= 0) return -1;
-	int n = snprintf(buf, (size_t)buflen, "ts=%.0f\ncpu_pct=%.2f\nmem_total_kb=%.0f\nmem_avail_kb=%.0f\nmem_used_pct=%.2f\ndisk_total_kb=%.0f\ndisk_free_kb=%.0f\ndisk_used_pct=%.2f\ntcp_open=%d\n", h->ts, h->cpu_pct, h->mem_total_kb, h->mem_avail_kb, (double)h->mem_used_pct, h->disk_total_kb, h->disk_free_kb, (double)h->disk_used_pct, h->tcp_open);
+	int n = snprintf(buf, (size_t)buflen, "ts=%.0f\nmono_s=%.3f\ncpu_pct=%.2f\nmem_total_kb=%.0f\nmem_avail_kb=%.0f\nmem_free_kb=%.0f\nmem_used_pct=%.2f\ndisk_total_kb=%.0f\ndisk_free_kb=%.0f\ndisk_used_pct=%.2f\ntcp_open=%d\n", h->ts, h->mono_s, h->cpu_pct, h->mem_total_kb, h->mem_avail_kb, h->mem_free_kb, (double)h->mem_used_pct, h->disk_total_kb, h->disk_free_kb, (double)h->disk_used_pct, h->tcp_open);
 	if(n < 0 || n>= buflen) return -1;
 	return n;
 }
@@ -130,9 +137,11 @@ int health_parse(const char *text, health_t *h){
 		int len = 0;
 		if(sscanf(p, "%31[^=\n]=%63[^\n]%n", key, val, &len) == 2){
 			if(strcmp(key, "ts") == 0){h->ts = strtod(val, NULL); seen++;}
+			else if(strcmp(key, "mono_s") == 0){h->mono_s = strtod(val, NULL); seen++;}
 			else if(strcmp(key, "cpu_pct") == 0){h->cpu_pct = strtod(val, NULL); seen++;}
 			else if(strcmp(key, "mem_total_kb") == 0){h->mem_total_kb = strtod(val, NULL); seen++;}
 			else if(strcmp(key, "mem_avail_kb") == 0){h->mem_avail_kb = strtod(val, NULL); seen++;}
+			else if(strcmp(key, "mem_free_kb") == 0){h->mem_free_kb = strtod(val, NULL); seen++;}
 			else if(strcmp(key, "mem_used_pct") == 0){h->mem_used_pct = strtof(val, NULL); seen++;}
 			else if(strcmp(key, "disk_total_kb") == 0){h->disk_total_kb = strtod(val, NULL); seen++;}
 			else if(strcmp(key, "disk_free_kb") == 0){h->disk_free_kb = strtod(val, NULL); seen++;}
@@ -144,7 +153,8 @@ int health_parse(const char *text, health_t *h){
 		if(nl == NULL)  break;
 		p = nl + 1;
 	}
-	return seen == 9 ? 0 : -1;
+	/* mono_s and mem_free_kb are newer keys; accept older health files too. */
+	return seen >= 9 ? 0 : -1;
 }
 
 int health_write_atomic(const char *dir, const health_t *h){
